@@ -6,6 +6,7 @@ import { Logo } from "@/components/logo"
 import { ChatInput } from "@/components/chat/chat-input"
 import { MessageParts } from "@/components/chat/message"
 import { PulsingDot } from "@/components/chat/pulsing-dot"
+import { QuickPrompts } from "@/components/chat/quick-prompts"
 import {
   initialMessages,
   transport,
@@ -61,6 +62,11 @@ export function Chat() {
               <p className="text-sm">
                 Помогу с вопросами аналитики — просто напишите, с чего начать.
               </p>
+              <QuickPrompts
+                onSelect={(text) => {
+                  void sendMessage({ text })
+                }}
+              />
             </div>
           )}
 

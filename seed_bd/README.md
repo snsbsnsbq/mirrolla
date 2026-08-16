@@ -5,13 +5,11 @@
 
 ## Предварительно
 
-1. Поднять базу:
+Стек должен быть запущен из корня репозитория (`docker compose up -d`):
+MongoDB слушает `localhost:27017`, URI — из корневого `.env`.
 
-```bash
-docker compose up -d
-```
-
-2. Установить зависимости:
+Положите `.xlsx` в этот каталог. Автопоиск: `озон*.xlsx`, `*ozon*.xlsx`,
+`Отзывы ВБ*.xlsx`, `*wb*.xlsx`.
 
 ```bash
 pip install -r seed_bd/requirements.txt
@@ -20,7 +18,7 @@ pip install -r seed_bd/requirements.txt
 ## Запуск
 
 ```bash
-# авто-поиск файлов "озон*.xlsx" и "Отзывы ВБ*.xlsx" в папке seed_bd/
+# авто-поиск файлов в папке seed_bd/
 python seed_bd/seed.py
 
 # либо явно указать файлы

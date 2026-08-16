@@ -21,6 +21,15 @@ export type Tools = {
       error?: string
     }
   }
+  ProductSales: {
+    input: {
+      codes: string[]
+      dateStart?: string
+      dateEnd?: string
+      limit?: number
+    }
+    output: Record<string, unknown>
+  }
   explainSalesDrop: {
     input: {
       code: string
@@ -69,6 +78,16 @@ export type Tools = {
     input: {
       window_days?: number
       limit?: number
+    }
+    output: Record<string, unknown>
+  }
+  managerAnalyticsReport: {
+    input: {
+      window_days?: number
+      limit?: number
+      min_reviews?: number
+      critical_days?: number
+      negative_min?: number
     }
     output: Record<string, unknown>
   }

@@ -17,7 +17,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from openai import AsyncOpenAI
 
 from balances import balance_refresh_loop
-from config import CORS_ORIGINS, MODEL, openai_api_key, openai_base_url
+from config import MODEL, openai_api_key, openai_base_url
 from db import close_mongo, connect_mongo, get_mongo_client
 from stream import stream_chat
 from tools import openai_tool_schemas
@@ -41,10 +41,11 @@ app = FastAPI(title="MirrollaAI Backend", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=CORS_ORIGINS,
-    allow_credentials=True,
+    allow_origins=["*"],
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["*"],
 )
 
 
