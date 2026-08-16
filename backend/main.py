@@ -7,6 +7,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
@@ -14,6 +16,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from openai import AsyncOpenAI
 
+from balances import balance_refresh_loop
 from config import CORS_ORIGINS, MODEL, openai_api_key, openai_base_url
 from db import close_mongo, connect_mongo, get_mongo_client
 from stream import stream_chat
@@ -23,8 +26,15 @@ from tools import openai_tool_schemas
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     await connect_mongo()
-    yield
-    await close_mongo()
+    # Фоновая задача: снэпшот остатков из 1С раз в час.
+    balances_task = asyncio.create_task(balance_refresh_loop())
+    try:
+        yield
+    finally:
+        balances_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await balances_task
+        await close_mongo()
 
 
 app = FastAPI(title="MirrollaAI Backend", lifespan=lifespan)

@@ -4,7 +4,7 @@ import { DefaultChatTransport } from "ai"
 // Инструменты, которые ассистент может вызывать на backend'е.
 // Типы соответствуют схемам в backend/tools.py.
 export type Tools = {
-  searchSales: {
+  searchReviews: {
     input: {
       query?: string
       source?: "ozon" | "wildberries"
@@ -17,9 +17,60 @@ export type Tools = {
     output: {
       total?: number
       returned?: number
-      sales?: Record<string, unknown>[]
+      reviews?: Record<string, unknown>[]
       error?: string
     }
+  }
+  explainSalesDrop: {
+    input: {
+      code: string
+      dateStart?: string
+      dateEnd?: string
+      compareDateStart?: string
+      compareDateEnd?: string
+    }
+    output: Record<string, unknown>
+  }
+  lowStockProducts: {
+    input: {
+      window_days?: number
+      threshold_days?: number
+      limit?: number
+    }
+    output: Record<string, unknown>
+  }
+  productionOrder: {
+    input: {
+      window_days?: number
+      lead_time_days?: number
+      target_cover_days?: number
+      limit?: number
+    }
+    output: Record<string, unknown>
+  }
+  marketOutperformers: {
+    input: {
+      window_days?: number
+      min_alpha?: number
+      min_units?: number
+      limit?: number
+    }
+    output: Record<string, unknown>
+  }
+  reviewsNeedingReply: {
+    input: {
+      window_days?: number
+      max_rating?: number
+      limit?: number
+    }
+    output: Record<string, unknown>
+  }
+  priceChangeCandidates: {
+    input: {
+      window_days?: number
+      limit?: number
+    }
+    output: Record<string, unknown>
   }
 }
 

@@ -12,7 +12,12 @@ from motor.motor_asyncio import (
     AsyncIOMotorDatabase,
 )
 
-from config import MONGO_DB, MONGO_SALES_COLLECTION, MONGODB_URI
+from config import (
+    MONGO_BALANCE_COLLECTION,
+    MONGO_DB,
+    MONGO_SALES_COLLECTION,
+    MONGODB_URI,
+)
 
 _client: AsyncIOMotorClient | None = None
 
@@ -45,6 +50,16 @@ def get_db() -> AsyncIOMotorDatabase:
 
 def sales_collection() -> AsyncIOMotorCollection:
     return get_db()[MONGO_SALES_COLLECTION]
+
+
+def balance_collection() -> AsyncIOMotorCollection:
+    """Снэпшот остатков по коду номенклатуры (один документ на код)."""
+    return get_db()[MONGO_BALANCE_COLLECTION]
+
+
+def balance_meta_collection() -> AsyncIOMotorCollection:
+    """Метаданные снэпшота остатков (время обновления, число позиций)."""
+    return get_db()[f"{MONGO_BALANCE_COLLECTION}_meta"]
 
 
 def serialize_value(value: Any) -> Any:

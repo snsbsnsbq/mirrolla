@@ -32,11 +32,13 @@ export function Chat() {
     isBusy && !(lastMessage?.role === "assistant" && hasVisibleText(lastMessage))
 
   useEffect(() => {
-    scrollRef.current?.scrollTo({
-      top: scrollRef.current.scrollHeight,
-      behavior: "smooth",
+    const el = scrollRef.current
+    if (!el) return
+    el.scrollTo({
+      top: el.scrollHeight,
+      behavior: isBusy ? "auto" : "smooth",
     })
-  }, [messages, status])
+  }, [messages, status, isBusy])
 
   return (
     <div className="flex h-full flex-col">

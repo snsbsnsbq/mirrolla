@@ -25,6 +25,9 @@ MONGODB_URI = os.getenv(
 )
 MONGO_DB = os.getenv("MONGO_DB", "mirrolla")
 MONGO_SALES_COLLECTION = os.getenv("MONGO_SALES_COLLECTION", "sales")
+# Коллекция со снэпшотом остатков из 1С (ProductBalances), обновляется по расписанию.
+MONGO_BALANCE_COLLECTION = os.getenv("MONGO_BALANCE_COLLECTION", "product_balances")
+
 
 # --- Интеграция с 1С УНФ (веб-сервис WebAssistant) ---
 # Базовый URL сервиса: http://<АдресСервера>/<ИмяWeb>/hs/WebAssistant
@@ -34,11 +37,15 @@ ONEC_BASE_URL = os.getenv(
 )
 ONEC_USER = os.getenv("ONEC_USER", "WebAssistant")
 ONEC_PASSWORD = os.getenv("ONEC_PASSWORD", "WebAssistant")
+ONEC_TIMEOUT = 30.0
 
+# Периодичность обновления снэпшота остатков (сек). По умолчанию — раз в час.
 try:
-    ONEC_TIMEOUT = float(os.getenv("ONEC_TIMEOUT", "30"))
+    BALANCE_SNAPSHOT_INTERVAL_SEC = int(
+        os.getenv("BALANCE_SNAPSHOT_INTERVAL_SEC", "3600")
+    )
 except ValueError:
-    ONEC_TIMEOUT = 30.0
+    BALANCE_SNAPSHOT_INTERVAL_SEC = 3600
 
 
 def openai_api_key() -> str | None:

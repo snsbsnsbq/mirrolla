@@ -1,4 +1,4 @@
-"""Наполнение MongoDB продажами из выгрузок маркетплейсов (Ozon, Wildberries).
+"""Наполнение MongoDB отзывами из выгрузок маркетплейсов (Ozon, Wildberries).
 
 Скрипт читает Excel-файлы (.xlsx), определяет формат по набору колонок,
 приводит колонки с общей сущностью к единому виду (унифицированная схема)
@@ -97,6 +97,11 @@ def stable_id(source: str, *parts) -> str:
     return f"{source}:{digest}"
 
 
+def compact(doc: dict) -> dict:
+    """Убрать незаполненные поля (None), чтобы не хранить их как null."""
+    return {k: v for k, v in doc.items() if v is not None}
+
+
 # ---------------------------------------------------------------------------
 # Унифицированная схема
 # ---------------------------------------------------------------------------
@@ -106,7 +111,8 @@ def stable_id(source: str, *parts) -> str:
 #   barcode, published_at, photos_count, videos_count, answers_count,
 #   seller_reply, helpful_plus, helpful_minus, order_number, receipt_status,
 #   review_status
-# Плюс raw — исходная строка для трассируемости.
+# Незаполненные для источника/строки поля не записываются (не хранятся как null).
+# Плюс raw — исходная строка для трассируемости (пустые ячейки также опущены).
 
 # Наборы колонок для распознавания формата
 OZON_MARKERS = {"Артикул", "SKU", "Название товара", "Оценка", "Дата публикации"}
@@ -127,45 +133,32 @@ def normalize_ozon(row: dict) -> dict:
     published_at = to_dt(row.get("Дата публикации"))
     seller_article = to_str(row.get("Артикул"))
     review_text = clean(row.get("Текст отзыва"))
-    return {
+    return compact({
         "_id": stable_id("ozon", order_number, seller_article, published_at, review_text),
         "source": "ozon",
-        "review_id": None,
         "seller_article": seller_article,
         "marketplace_sku": to_str(row.get("SKU")),
         "product_name": clean(row.get("Название товара")),
-        "brand": None,
         "rating": to_int(row.get("Оценка")),
         "review_text": review_text,
-        "pros": None,
-        "cons": None,
-        "author_name": None,
-        "region": None,
-        "color": None,
-        "size": None,
-        "barcode": None,
         "published_at": published_at,
         "photos_count": to_int(row.get("Количество фото")),
         "videos_count": to_int(row.get("Количество видео")),
         "answers_count": to_int(row.get("Количество ответов на отзыв")),
-        "seller_reply": None,
-        "helpful_plus": None,
-        "helpful_minus": None,
         "order_number": order_number,
         "receipt_status": clean(row.get("Статус получения")),
         "review_status": clean(row.get("Статус отзыва")),
-    }
+    })
 
 
 def normalize_wb(row: dict) -> dict:
     review_id = to_str(row.get("ID отзыва"))
-    return {
+    return compact({
         "_id": stable_id("wb", review_id),
         "source": "wildberries",
         "review_id": review_id,
         "seller_article": to_str(row.get("Артикул продавца")),
         "marketplace_sku": to_str(row.get("Артикул WB")),
-        "product_name": None,
         "brand": clean(row.get("Бренд")),
         "rating": to_int(row.get("Количество звезд")),
         "review_text": clean(row.get("Текст отзыва")),
@@ -177,16 +170,10 @@ def normalize_wb(row: dict) -> dict:
         "size": to_str(row.get("Размер")),
         "barcode": to_str(row.get("Штрихкод")),
         "published_at": to_dt(row.get("Дата")),
-        "photos_count": None,
-        "videos_count": None,
-        "answers_count": None,
         "seller_reply": clean(row.get("Ответ")),
         "helpful_plus": to_int(row.get("Полезность (количество плюсов)")),
         "helpful_minus": to_int(row.get("Полезность (количество минусов)")),
-        "order_number": None,
-        "receipt_status": None,
-        "review_status": None,
-    }
+    })
 
 
 NORMALIZERS = {"ozon": normalize_ozon, "wildberries": normalize_wb}
@@ -208,7 +195,7 @@ def iter_docs(path: Path):
             chunk = df.iloc[start:start + BATCH_SIZE]
             for record in chunk.to_dict(orient="records"):
                 doc = normalize(record)
-                doc["raw"] = {c: clean(record.get(c)) for c in raw_cols}
+                doc["raw"] = compact({c: clean(record.get(c)) for c in raw_cols})
                 yield doc
 
 
