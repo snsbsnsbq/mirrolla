@@ -4,15 +4,16 @@
 имеет Python-реализацию. Реестр `TOOLS` связывает имя инструмента с его
 описанием и обработчиком.
 
-Источник спроса — коллекция `sales` (отзывы Ozon и Wildberries). Отзыв ≈
-прокси спроса: `sales.seller_article` совпадает с кодом номенклатуры 1С, что
-связывает отзывы, остатки и товары по одному ключу. Остатки для портфельных
-тулов (lowStockProducts, productionOrder) берутся из часового снэпшота
-`ProductBalances` (см. `balances.py`); точечные тулы (ProductBalances,
-explainSalesDrop) ходят в 1С напрямую.
+Источник СПРОСА — реальные продажи в штуках из 1С: дневной снэпшот
+`ProductSales` (см. `sales_snapshot.py`, коллекция `product_sales`). Спрос
+считается как продажи/день по коду номенклатуры за окно. Остатки — из часового
+снэпшота `ProductBalances` (см. `balances.py`). Коллекция отзывов `sales`
+(Ozon/Wildberries) используется только для качественных сигналов: рейтинг,
+негатив, жалобы на цену и очередь ответов. Все три источника связаны по
+одному ключу: `code` = `seller_article` = код номенклатуры 1С.
 
-ВАЖНО про горизонт данных: выгрузка отзывов имеет дату отсечки (последний
-`published_at`). Все окна тулов привязываются к этой дате, а не к «сегодня»,
+ВАЖНО про горизонт данных: снэпшот продаж имеет дату отсечки (последний день с
+продажами). Портфельные тулы привязывают окна к этой дате, а не к «сегодня»,
 и возвращают её в поле `data_through`.
 """
 
@@ -32,6 +33,12 @@ from db import (
     serialize_doc,
 )
 from onec import OneCError, call_function
+from sales_snapshot import (
+    NO_SALES_NOTE,
+    get_code_sales,
+    get_sales_demand_by_code,
+    latest_sales_date,
+)
 
 
 @dataclass
@@ -166,9 +173,9 @@ def _trend_evidence(now: float, prev: float) -> str:
     """Было → стало: абсолютный прирост и процент, чтобы 2000→2500 не проигрывало 1→32."""
     delta = now - prev
     if prev <= 0:
-        return f"отзывы 0 → {now:g} ({delta:+g}, новая позиция)"
+        return f"продажи 0 → {now:g} шт ({delta:+g}, новая позиция)"
     pct = (now - prev) / prev * 100
-    return f"отзывы {prev:g} → {now:g} ({delta:+g}, {pct:+.0f}%)"
+    return f"продажи {prev:g} → {now:g} шт ({delta:+g}, {pct:+.0f}%)"
 
 
 def _clip_text(value: Any, limit: int = 240) -> str | None:
@@ -559,14 +566,14 @@ def _build_hypotheses(
     reviews_now: dict[str, Any] | None,
     reviews_prev: dict[str, Any] | None,
 ) -> list[dict[str, Any]]:
-    """Гипотезы причин по спросу-прокси (поток отзывов), остатку и рейтингу."""
+    """Гипотезы причин по продажам 1С (штуки), остатку и рейтингу отзывов."""
     hyps: list[dict[str, Any]] = []
     if qty_prev <= 0 and qty_now <= 0:
         hyps.append(
             {
-                "cause": "no_reviews",
+                "cause": "no_sales",
                 "confidence": "high",
-                "evidence": "отзывов не было ни в текущем, ни в предыдущем окне",
+                "evidence": "продаж не было ни в текущем, ни в предыдущем окне",
             }
         )
         return hyps
@@ -577,7 +584,7 @@ def _build_hypotheses(
                 "cause": "demand_drop",
                 "confidence": "medium",
                 "evidence": (
-                    f"поток отзывов {qty_prev:g} → {qty_now:g}"
+                    f"продажи {qty_prev:g} → {qty_now:g} шт"
                     + (f" ({delta_pct:g}%)" if delta_pct is not None else "")
                 ),
             }
@@ -588,7 +595,7 @@ def _build_hypotheses(
                 "cause": "demand_grew",
                 "confidence": "medium",
                 "evidence": (
-                    f"поток отзывов вырос {qty_prev:g} → {qty_now:g}"
+                    f"продажи выросли {qty_prev:g} → {qty_now:g} шт"
                     + (f" ({delta_pct:g}%)" if delta_pct is not None else "")
                 ),
             }
@@ -598,7 +605,7 @@ def _build_hypotheses(
             {
                 "cause": "no_drop",
                 "confidence": "medium",
-                "evidence": f"поток отзывов не снизился: {qty_prev:g} → {qty_now:g}",
+                "evidence": f"продажи не снизились: {qty_prev:g} → {qty_now:g} шт",
             }
         )
 
@@ -654,7 +661,7 @@ def _build_hypotheses(
 
 
 async def _explain_sales_drop(args: dict[str, Any]) -> dict[str, Any]:
-    """Почему упал спрос: поток отзывов за два окна + рейтинг + текущий остаток."""
+    """Почему упали продажи: продажи 1С за два окна + рейтинг отзывов + остаток."""
     codes = _normalize_codes(args.get("code")) or _normalize_codes(args.get("codes"))
     if not codes:
         return {
@@ -665,9 +672,9 @@ async def _explain_sales_drop(args: dict[str, Any]) -> dict[str, Any]:
         }
     code = codes[0]
 
-    anchor = await _latest_review_date()
+    anchor = await latest_sales_date()
     if anchor is None:
-        return {"error": _NO_REVIEWS_NOTE}
+        return {"error": NO_SALES_NOTE}
     periods = _resolve_periods(args, anchor)
     if isinstance(periods, dict):
         return periods
@@ -677,6 +684,10 @@ async def _explain_sales_drop(args: dict[str, Any]) -> dict[str, Any]:
     prev_from, prev_until = _period_bounds(prev_start, prev_end)
 
     balances_task = _safe_onec("ProductBalances", [code])
+    # Продажи в штуках по окнам — из снэпшота 1С.
+    qty_now = await get_code_sales(code, now_from, now_until)
+    qty_prev = await get_code_sales(code, prev_from, prev_until)
+    # Отзывы за окна — для рейтинга и негатива (качественный сигнал).
     try:
         cursor = sales_collection().find(
             {
@@ -686,8 +697,8 @@ async def _explain_sales_drop(args: dict[str, Any]) -> dict[str, Any]:
             {"raw": 0},
         )
         docs: list[dict[str, Any]] = [serialize_doc(doc) async for doc in cursor]
-    except Exception as exc:  # noqa: BLE001
-        return {"error": f"Не удалось прочитать отзывы: {exc}"}
+    except Exception:  # noqa: BLE001
+        docs = []
     (balances, balances_err) = await balances_task
 
     now_docs: list[dict[str, Any]] = []
@@ -710,8 +721,6 @@ async def _explain_sales_drop(args: dict[str, Any]) -> dict[str, Any]:
 
     reviews_now_stats = _review_stats(now_docs)
     reviews_prev_stats = _review_stats(prev_docs)
-    qty_now = float(reviews_now_stats["count"])
-    qty_prev = float(reviews_prev_stats["count"])
 
     balance_rows = _find_by_code(balances, code)
     balance = (
@@ -742,12 +751,12 @@ async def _explain_sales_drop(args: dict[str, Any]) -> dict[str, Any]:
         "current_period": {
             "from": date_start.isoformat(),
             "to": date_end.isoformat(),
-            "reviews": qty_now,
+            "sales_units": qty_now,
         },
         "previous_period": {
             "from": prev_start.isoformat(),
             "to": prev_end.isoformat(),
-            "reviews": qty_prev,
+            "sales_units": qty_prev,
         },
         "delta": qty_now - qty_prev,
         "delta_pct": delta_pct,
@@ -764,10 +773,11 @@ async def _explain_sales_drop(args: dict[str, Any]) -> dict[str, Any]:
             reviews_prev=reviews_prev_stats,
         ),
         "limitations": [
-            "Спрос оценивается по потоку отзывов (прокси), а не по продажам в штуках",
+            "Спрос — продажи 1С в штуках (отгрузки учётки), не FBO маркетплейса",
+            "Рейтинг и негатив — из отзывов за те же окна (качественный сигнал)",
             "Остаток — текущий из 1С ProductBalances, истории остатков нет",
             "Нет данных о цене, рекламе и выдаче на маркетплейсе",
-            f"Данные отзывов доступны по {anchor.isoformat()} включительно",
+            f"Данные продаж доступны по {anchor.isoformat()} включительно",
         ],
     }
     if balances_err:
@@ -779,16 +789,16 @@ async def _explain_sales_drop(args: dict[str, Any]) -> dict[str, Any]:
 
 
 async def _low_stock_products(args: dict[str, Any]) -> dict[str, Any]:
-    """Что скоро закончится: спрос по отзывам (шт/день-прокси) + остаток из 1С."""
+    """Что скоро закончится: спрос по продажам 1С (шт/день) + остаток из 1С."""
     window_days = _arg_int(args, "window_days", 30, 1, 180)
     threshold_days = _arg_float(args, "threshold_days", 14.0, 0.0)
     limit = _arg_int(args, "limit", 20, 1, 100)
 
-    anchor = await _latest_review_date()
+    anchor = await latest_sales_date()
     if anchor is None:
-        return {"note": _NO_REVIEWS_NOTE, "checked_products": 0, "products": []}
+        return {"note": NO_SALES_NOTE, "checked_products": 0, "products": []}
     now_start, now_end, _, _ = _windows(anchor, window_days)
-    demand = await _review_demand_by_code(now_start, now_end)
+    demand = await get_sales_demand_by_code(now_start, now_end)
     if not demand:
         return {
             "window_days": window_days,
@@ -796,7 +806,7 @@ async def _low_stock_products(args: dict[str, Any]) -> dict[str, Any]:
             "checked_products": 0,
             "returned": 0,
             "products": [],
-            "note": _NO_REVIEWS_NOTE,
+            "note": NO_SALES_NOTE,
         }
 
     balance_by_code, name_by_code, refreshed_at = await get_balance_snapshot_or_refresh()
@@ -804,8 +814,8 @@ async def _low_stock_products(args: dict[str, Any]) -> dict[str, Any]:
     items: list[dict[str, Any]] = []
     zero_stock_skipped = 0
     for code, d in demand.items():
-        count = float(d["count"])
-        v = count / window_days
+        units = float(d["quantity"])
+        v = units / window_days
         if v <= 0:
             continue
         stock = balance_by_code.get(code, 0.0)
@@ -821,14 +831,14 @@ async def _low_stock_products(args: dict[str, Any]) -> dict[str, Any]:
                 "code": code,
                 "seller_article": code,
                 "name": name_by_code.get(code) or d.get("name"),
-                "demand_reviews": count,
+                "demand_units": round(units, 2),
                 "demand_per_day": round(v, 2),
                 "stock": stock,
                 "days_of_cover": round(days_of_cover, 1),
                 "below_threshold": below,
                 "evidence": (
-                    f"{v:.2f} отзыв/день за {window_days} дн., остаток {stock:g} → "
-                    f"хватит ~{days_of_cover:.0f} дн. (оценка сверху)"
+                    f"{v:.2f} шт/день за {window_days} дн. (продажи 1С {units:g} шт), "
+                    f"остаток {stock:g} → хватит ~{days_of_cover:.0f} дн."
                 ),
             }
         )
@@ -839,19 +849,19 @@ async def _low_stock_products(args: dict[str, Any]) -> dict[str, Any]:
     min_cover = items[0]["days_of_cover"] if items else None
     if not items:
         summary = (
-            f"За {window_days} дн. нет товаров с отзывами и ненулевым остатком — "
+            f"За {window_days} дн. нет товаров с продажами и ненулевым остатком — "
             f"список пуст (нулевых балансов пропущено: {zero_stock_skipped})."
         )
     elif not urgent:
         summary = (
-            f"Проверено {len(items)} товаров с отзывами за {window_days} дн. "
-            f"Ни один не заканчивается по прокси-оценке: покрытие всех ≥ "
+            f"Проверено {len(items)} товаров с продажами за {window_days} дн. "
+            f"Ни один не заканчивается: покрытие всех ≥ "
             f"{threshold_days:g} дн. Минимум ~{min_cover} дн. Ниже — ближайшие "
             f"по запасу, это не срочные позиции."
         )
     else:
         summary = (
-            f"Проверено {len(items)} товаров с отзывами за {window_days} дн. "
+            f"Проверено {len(items)} товаров с продажами за {window_days} дн. "
             f"Ниже порога {threshold_days:g} дн.: {len(urgent)}."
         )
     return {
@@ -867,15 +877,13 @@ async def _low_stock_products(args: dict[str, Any]) -> dict[str, Any]:
         "returned": len(returned),
         "products": returned,
         "limitations": [
-            "Скорость — это отзывы/день (прокси спроса), а НЕ продажи в штуках; "
-            "отзыв оставляет лишь часть покупателей, поэтому реальная скорость "
-            "выше, а days_of_cover — оптимистичная оценка сверху (реально хватит "
-            "на меньше дней)",
+            "Скорость — продажи 1С в штуках/день за окно (отгрузки из учётной "
+            "системы), не FBO-продажи маркетплейса",
             "Остаток — из часового снэпшота 1С ProductBalances (склад учётки), "
             "не FBO маркетплейса; истории остатков нет",
             "Позиции с нулевым остатком исключены (они уже кончились, а не "
             "«заканчиваются»)",
-            f"Данные отзывов доступны по {anchor.isoformat()} включительно",
+            f"Данные продаж доступны по {anchor.isoformat()} включительно",
         ],
     }
 
@@ -884,19 +892,19 @@ async def _low_stock_products(args: dict[str, Any]) -> dict[str, Any]:
 
 
 async def _production_order(args: dict[str, Any]) -> dict[str, Any]:
-    """Что заказать в производство: горизонт × спрос(отзывы/день) − остаток."""
+    """Что заказать в производство: горизонт × спрос(продажи 1С/день) − остаток."""
     window_days = _arg_int(args, "window_days", 30, 1, 180)
     lead_time_days = _arg_int(args, "lead_time_days", 21, 1, 180)
     target_cover_days = _arg_int(args, "target_cover_days", 30, 1, 180)
     near_zero_days = _arg_float(args, "near_zero_days", 10.0, 0.0)
-    min_reviews = _arg_float(args, "min_reviews", 2.0, 0.0)
+    min_units = _arg_float(args, "min_units", 1.0, 0.0)
     limit = _arg_int(args, "limit", 20, 1, 100)
 
-    anchor = await _latest_review_date()
+    anchor = await latest_sales_date()
     if anchor is None:
-        return {"note": _NO_REVIEWS_NOTE, "checked_products": 0, "products": []}
+        return {"note": NO_SALES_NOTE, "checked_products": 0, "products": []}
     now_start, now_end, _, _ = _windows(anchor, window_days)
-    demand = await _review_demand_by_code(now_start, now_end)
+    demand = await get_sales_demand_by_code(now_start, now_end)
     if not demand:
         return {
             "window_days": window_days,
@@ -904,7 +912,7 @@ async def _production_order(args: dict[str, Any]) -> dict[str, Any]:
             "checked_products": 0,
             "returned": 0,
             "products": [],
-            "note": _NO_REVIEWS_NOTE,
+            "note": NO_SALES_NOTE,
         }
 
     balance_by_code, name_by_code, refreshed_at = await get_balance_snapshot_or_refresh()
@@ -912,18 +920,18 @@ async def _production_order(args: dict[str, Any]) -> dict[str, Any]:
     horizon = lead_time_days + target_cover_days
     items: list[dict[str, Any]] = []
     for code, d in demand.items():
-        count = float(d["count"])
-        v = count / window_days
+        units = float(d["quantity"])
+        v = units / window_days
         if v <= 0:
             continue
         stock = balance_by_code.get(code, 0.0)
         days_of_cover = stock / v
         need = horizon * v - stock
         qty = max(0, math.ceil(need - 1e-9)) if need > 0 else 0
-        # К заказу: то, что реально продаётся (спрос по отзывам), но чей остаток
+        # К заказу: то, что реально продаётся (продажи 1С), но чей остаток
         # нулевой или околонулевой (быстро кончается). Товары с большим запасом
         # не трогаем, даже если формально qty > 0.
-        sells = count >= min_reviews
+        sells = units >= min_units
         near_zero = stock <= 0 or days_of_cover <= near_zero_days
         needed = sells and near_zero and qty >= 1
         items.append(
@@ -935,16 +943,17 @@ async def _production_order(args: dict[str, Any]) -> dict[str, Any]:
                 "needed": needed,
                 "sells": sells,
                 "near_zero": near_zero,
-                "demand_reviews": count,
+                "demand_units": round(units, 2),
                 "demand_per_day": round(v, 2),
                 "stock": stock,
                 "days_of_cover": round(days_of_cover, 1),
                 "lead_time_days": lead_time_days,
                 "target_cover_days": target_cover_days,
                 "evidence": (
-                    f"{v:.2f} отзыв/день, остаток {stock:g} (~{days_of_cover:.0f} дн.), "
-                    f"цель {horizon} дн. (производство {lead_time_days} + запас "
-                    f"{target_cover_days}) → рекомендую заказать {qty:g} шт"
+                    f"{v:.2f} шт/день (продажи 1С {units:g} шт), остаток {stock:g} "
+                    f"(~{days_of_cover:.0f} дн.), цель {horizon} дн. (производство "
+                    f"{lead_time_days} + запас {target_cover_days}) → рекомендую "
+                    f"заказать {qty:g} шт"
                 ),
             }
         )
@@ -957,16 +966,16 @@ async def _production_order(args: dict[str, Any]) -> dict[str, Any]:
     returned = needed[:limit] if needed else items[:limit]
     min_cover = min((it["days_of_cover"] for it in items), default=None)
     if not items:
-        summary = f"За {window_days} дн. нет товаров с отзывами — заказывать нечего."
+        summary = f"За {window_days} дн. нет товаров с продажами — заказывать нечего."
     elif not needed:
         summary = (
-            f"Проверено {len(items)} товаров с отзывами за {window_days} дн. "
+            f"Проверено {len(items)} товаров с продажами за {window_days} дн. "
             f"К заказу ничего: у продающихся позиций остаток не околонулевой "
             f"(порог {near_zero_days:g} дн.). Минимальное покрытие ~{min_cover} дн."
         )
     else:
         summary = (
-            f"Проверено {len(items)} товаров с отзывами за {window_days} дн. "
+            f"Проверено {len(items)} товаров с продажами за {window_days} дн. "
             f"К заказу: {len(needed)} позиций — реально продаются, но остаток "
             f"нулевой/околонулевой (≤ {near_zero_days:g} дн.). В ответе: заголовок "
             f"«Первые {len(returned)} позиций по приоритету:», по каждой строке "
@@ -979,7 +988,7 @@ async def _production_order(args: dict[str, Any]) -> dict[str, Any]:
         "target_cover_days": target_cover_days,
         "horizon_days": horizon,
         "near_zero_days": near_zero_days,
-        "min_reviews": min_reviews,
+        "min_units": min_units,
         "data_through": anchor.isoformat(),
         "balances_as_of": refreshed_at.isoformat() if refreshed_at else None,
         "checked_products": len(items),
@@ -989,14 +998,14 @@ async def _production_order(args: dict[str, Any]) -> dict[str, Any]:
         "returned": len(returned),
         "products": returned,
         "limitations": [
-            "Скорость — отзывы/день (прокси спроса), а НЕ продажи в штуках; "
-            "реальный спрос выше, поэтому рекомендованное qty — оценка СНИЗУ",
+            "Скорость — продажи 1С в штуках/день за окно (отгрузки из учётной "
+            "системы), не FBO-продажи маркетплейса",
             "К заказу отбираются только продающиеся позиции с нулевым/околонулевым "
             "остатком; товары с большим запасом не предлагаются",
             "Срок производства и целевой запас — заданные параметры, не из 1С",
             "Нет незавершённого производства, MOQ и размещённых заказов",
             "Остаток — из часового снэпшота 1С ProductBalances, не FBO маркетплейса",
-            f"Данные отзывов доступны по {anchor.isoformat()} включительно",
+            f"Данные продаж доступны по {anchor.isoformat()} включительно",
         ],
     }
 
@@ -1005,18 +1014,18 @@ async def _production_order(args: dict[str, Any]) -> dict[str, Any]:
 
 
 async def _market_outperformers(args: dict[str, Any]) -> dict[str, Any]:
-    """Кто растёт быстрее рынка по потоку отзывов (прокси спроса)."""
+    """Кто растёт быстрее рынка по продажам 1С (штуки)."""
     window_days = _arg_int(args, "window_days", 30, 1, 180)
     min_alpha = _arg_float(args, "min_alpha", 0.20, 0.0, 5.0)
-    min_reviews = _arg_float(args, "min_reviews", 3.0, 0.0)
+    min_units = _arg_float(args, "min_units", 5.0, 0.0)
     limit = _arg_int(args, "limit", 20, 1, 100)
 
-    anchor = await _latest_review_date()
+    anchor = await latest_sales_date()
     if anchor is None:
-        return {"note": _NO_REVIEWS_NOTE, "checked_products": 0, "products": []}
+        return {"note": NO_SALES_NOTE, "checked_products": 0, "products": []}
     now_start, now_end, prev_start, prev_end = _windows(anchor, window_days)
-    demand_now = await _review_demand_by_code(now_start, now_end)
-    demand_prev = await _review_demand_by_code(prev_start, prev_end)
+    demand_now = await get_sales_demand_by_code(now_start, now_end)
+    demand_prev = await get_sales_demand_by_code(prev_start, prev_end)
     if not demand_now and not demand_prev:
         return {
             "window_days": window_days,
@@ -1024,11 +1033,11 @@ async def _market_outperformers(args: dict[str, Any]) -> dict[str, Any]:
             "checked_products": 0,
             "returned": 0,
             "products": [],
-            "note": _NO_REVIEWS_NOTE,
+            "note": NO_SALES_NOTE,
         }
 
-    now_by = {c: float(d["count"]) for c, d in demand_now.items()}
-    prev_by = {c: float(d["count"]) for c, d in demand_prev.items()}
+    now_by = {c: float(d["quantity"]) for c, d in demand_now.items()}
+    prev_by = {c: float(d["quantity"]) for c, d in demand_prev.items()}
     market_now = sum(now_by.values())
     market_prev = sum(prev_by.values())
     if market_prev <= 0:
@@ -1038,7 +1047,7 @@ async def _market_outperformers(args: dict[str, Any]) -> dict[str, Any]:
             "checked_products": len(set(now_by) | set(prev_by)),
             "returned": 0,
             "products": [],
-            "note": "В предыдущем окне нет отзывов — не с чем сравнить рост.",
+            "note": "В предыдущем окне нет продаж — не с чем сравнить рост.",
         }
     market_growth = market_now / market_prev - 1.0
     codes = sorted(set(now_by) | set(prev_by))
@@ -1048,7 +1057,7 @@ async def _market_outperformers(args: dict[str, Any]) -> dict[str, Any]:
     for code in codes:
         prev = prev_by.get(code, 0.0)
         now = now_by.get(code, 0.0)
-        if prev < min_reviews and now < min_reviews:
+        if prev < min_units and now < min_units:
             skipped += 1
             continue
         name = (demand_now.get(code) or demand_prev.get(code) or {}).get("name")
@@ -1064,13 +1073,13 @@ async def _market_outperformers(args: dict[str, Any]) -> dict[str, Any]:
             )
             growth_pct = None
             alpha_pp = None
-            outperforms = now >= min_reviews
+            outperforms = now >= min_units
         else:
             sku_growth = now / prev - 1.0
             alpha = sku_growth - market_growth
             evidence = (
-                f"отзывы {prev:g} → {now:g} ({delta:+g}, {sku_growth:+.0%} vs рынок "
-                f"{market_growth:+.0%}, альфа {alpha:+.0%})"
+                f"продажи {prev:g} → {now:g} шт ({delta:+g}, {sku_growth:+.0%} vs "
+                f"рынок {market_growth:+.0%}, альфа {alpha:+.0%})"
             )
             growth_pct = round(sku_growth * 100, 1)
             alpha_pp = round(alpha * 100, 1)
@@ -1080,10 +1089,10 @@ async def _market_outperformers(args: dict[str, Any]) -> dict[str, Any]:
                 "code": code,
                 "seller_article": code,
                 "name": name,
-                "reviews_now": round(now, 2),
-                "reviews_prev": round(prev, 2),
+                "sales_now": round(now, 2),
+                "sales_prev": round(prev, 2),
                 "delta": round(delta, 2),
-                "excess_reviews": round(excess, 2),
+                "excess_units": round(excess, 2),
                 "growth_pct": growth_pct,
                 "market_growth_pct": round(market_growth * 100, 1),
                 "alpha_pp": alpha_pp,
@@ -1099,7 +1108,7 @@ async def _market_outperformers(args: dict[str, Any]) -> dict[str, Any]:
     comparable.sort(
         key=lambda it: (
             0 if it["outperforms"] else 1,
-            -(it.get("excess_reviews") or 0),
+            -(it.get("excess_units") or 0),
             -(it.get("delta") or 0),
         )
     )
@@ -1109,22 +1118,22 @@ async def _market_outperformers(args: dict[str, Any]) -> dict[str, Any]:
     best_alpha = max(alphas) if alphas else None
     if not comparable:
         summary = (
-            f"Рынок (свой ассортимент по отзывам) {market_prev:g} → {market_now:g} "
-            f"({market_growth:+.0%}). Нет SKU с ≥ {min_reviews:g} отзывами — "
+            f"Рынок (свой ассортимент по продажам) {market_prev:g} → {market_now:g} "
+            f"шт ({market_growth:+.0%}). Нет SKU с ≥ {min_units:g} шт — "
             f"сравнивать некого."
         )
     elif not winners:
         summary = (
-            f"Рынок (свой ассортимент по отзывам) {market_prev:g} → {market_now:g} "
-            f"({market_growth:+.0%}) за {window_days} дн. Сравнимых SKU: "
+            f"Рынок (свой ассортимент по продажам) {market_prev:g} → {market_now:g} "
+            f"шт ({market_growth:+.0%}) за {window_days} дн. Сравнимых SKU: "
             f"{len(comparable)}. Никто не обгоняет рынок на {min_alpha:.0%}: "
             f"лучшая альфа {best_alpha:+.1f} п.п."
         )
     else:
         new_winners = sum(1 for it in winners if it.get("is_new"))
         summary = (
-            f"Рынок (свой ассортимент по отзывам) {market_prev:g} → {market_now:g} "
-            f"({market_growth:+.0%}). Сравнимых SKU: {len(comparable)}. "
+            f"Рынок (свой ассортимент по продажам) {market_prev:g} → {market_now:g} "
+            f"шт ({market_growth:+.0%}). Сравнимых SKU: {len(comparable)}. "
             f"Обгоняют рынок: {len(winners)}"
             + (f", из них новых: {new_winners}." if new_winners else ".")
         )
@@ -1139,11 +1148,11 @@ async def _market_outperformers(args: dict[str, Any]) -> dict[str, Any]:
             "to": (anchor - timedelta(days=window_days)).isoformat(),
         },
         "data_through": anchor.isoformat(),
-        "market_reviews_now": round(market_now, 2),
-        "market_reviews_prev": round(market_prev, 2),
+        "market_sales_now": round(market_now, 2),
+        "market_sales_prev": round(market_prev, 2),
         "market_growth_pct": round(market_growth * 100, 1),
         "min_alpha": min_alpha,
-        "min_reviews": min_reviews,
+        "min_units": min_units,
         "checked_products": len(codes),
         "comparable_products": len(comparable),
         "skipped_low_history": skipped,
@@ -1153,13 +1162,14 @@ async def _market_outperformers(args: dict[str, Any]) -> dict[str, Any]:
         "returned": len(returned),
         "products": returned,
         "limitations": [
-            "Сигнал роста — поток отзывов (прокси спроса), не продажи в штуках",
-            "«Рынок» — весь собственный ассортимент в отзывах, не категория "
+            "Сигнал роста — продажи 1С в штуках (отгрузки учётки), не FBO "
+            "маркетплейса и не выручка в рублях",
+            "«Рынок» — весь собственный ассортимент по продажам 1С, не категория "
             "Ozon/WB и не конкуренты",
-            "Ранжирование по excess_reviews (штуки сверх ожидаемого от рынка), "
+            "Ранжирование по excess_units (штуки сверх ожидаемого от рынка), "
             "не по сырому проценту: крупный абсолютный прирост выше мелкого "
             "1→32 с большой относительной динамикой",
-            f"Данные отзывов доступны по {anchor.isoformat()} включительно",
+            f"Данные продаж доступны по {anchor.isoformat()} включительно",
         ],
     }
 
@@ -1306,17 +1316,24 @@ async def _reviews_needing_reply(args: dict[str, Any]) -> dict[str, Any]:
 
 
 async def _price_change_candidates(args: dict[str, Any]) -> dict[str, Any]:
-    """Направление смены цены по спросу (отзывы), рейтингу и жалобам на цену."""
+    """Направление смены цены по продажам 1С, рейтингу и жалобам на цену.
+
+    Спрос — продажи в штуках из снэпшота 1С; рейтинг и жалобы на цену — из
+    отзывов (качественный сигнал) за те же окна.
+    """
     window_days = _arg_int(args, "window_days", 30, 1, 180)
-    min_reviews = _arg_float(args, "min_reviews", 5.0, 0.0)
+    min_units = _arg_float(args, "min_units", 10.0, 0.0)
     limit = _arg_int(args, "limit", 20, 1, 100)
 
-    anchor = await _latest_review_date()
+    anchor = await latest_sales_date()
     if anchor is None:
-        return {"note": _NO_REVIEWS_NOTE, "checked_products": 0, "products": []}
+        return {"note": NO_SALES_NOTE, "checked_products": 0, "products": []}
     now_start, now_end, prev_start, prev_end = _windows(anchor, window_days)
-    demand_now = await _review_demand_by_code(now_start, now_end)
-    demand_prev = await _review_demand_by_code(prev_start, prev_end)
+    demand_now = await get_sales_demand_by_code(now_start, now_end)
+    demand_prev = await get_sales_demand_by_code(prev_start, prev_end)
+    # Рейтинг и жалобы на цену — из отзывов за те же окна (качественный сигнал).
+    reviews_now = await _review_demand_by_code(now_start, now_end)
+    reviews_prev = await _review_demand_by_code(prev_start, prev_end)
     complaints = await _price_complaints_by_code(prev_start, now_end)
     if not demand_now and not demand_prev:
         return {
@@ -1325,7 +1342,7 @@ async def _price_change_candidates(args: dict[str, Any]) -> dict[str, Any]:
             "checked_products": 0,
             "returned": 0,
             "products": [],
-            "note": _NO_REVIEWS_NOTE,
+            "note": NO_SALES_NOTE,
         }
 
     codes = sorted(set(demand_now) | set(demand_prev))
@@ -1334,12 +1351,14 @@ async def _price_change_candidates(args: dict[str, Any]) -> dict[str, Any]:
     for code in codes:
         dn = demand_now.get(code) or {}
         dp = demand_prev.get(code) or {}
-        now_qty = float(dn.get("count") or 0)
-        prev_qty = float(dp.get("count") or 0)
-        if now_qty < min_reviews and prev_qty < min_reviews:
+        now_qty = float(dn.get("quantity") or 0)
+        prev_qty = float(dp.get("quantity") or 0)
+        if now_qty < min_units and prev_qty < min_units:
             continue
-        avg_now = dn.get("avg_rating")
-        avg_prev = dp.get("avg_rating")
+        rn = reviews_now.get(code) or {}
+        rp = reviews_prev.get(code) or {}
+        avg_now = rn.get("avg_rating")
+        avg_prev = rp.get("avg_rating")
         rating_drop = (
             isinstance(avg_now, (int, float))
             and isinstance(avg_prev, (int, float))
@@ -1359,7 +1378,7 @@ async def _price_change_candidates(args: dict[str, Any]) -> dict[str, Any]:
         if dropped:
             direction = "lower"
             confidence = "high" if price_hits >= 2 else ("medium" if price_hits else "low")
-            why.append(f"спрос (отзывы) {prev_qty:g} → {now_qty:g}")
+            why.append(f"продажи {prev_qty:g} → {now_qty:g} шт")
             if price_hits:
                 why.append(f"жалоб на цену: {price_hits}")
         elif price_hits >= 3 and not grew:
@@ -1370,7 +1389,7 @@ async def _price_change_candidates(args: dict[str, Any]) -> dict[str, Any]:
             direction = "raise"
             confidence = "low"
             why.append(
-                f"спрос растёт {prev_qty:g} → {now_qty:g}, рейтинг {avg_now}, "
+                f"продажи растут {prev_qty:g} → {now_qty:g} шт, рейтинг {avg_now}, "
                 f"жалоб на цену нет"
             )
         if not direction:
@@ -1386,8 +1405,8 @@ async def _price_change_candidates(args: dict[str, Any]) -> dict[str, Any]:
                 "name": dn.get("name") or dp.get("name"),
                 "direction": direction,
                 "confidence": confidence,
-                "reviews_now": round(now_qty, 2),
-                "reviews_prev": round(prev_qty, 2),
+                "sales_now": round(now_qty, 2),
+                "sales_prev": round(prev_qty, 2),
                 "delta_pct": delta_pct,
                 "avg_rating": avg_now,
                 "price_complaints": price_hits,
@@ -1406,11 +1425,12 @@ async def _price_change_candidates(args: dict[str, Any]) -> dict[str, Any]:
         "returned": len(returned),
         "products": returned,
         "limitations": [
-            "Спрос — поток отзывов (прокси), не продажи в штуках; сумму в рублях "
+            "Спрос — продажи 1С в штуках (отгрузки учётки), сумму в рублях "
             "считать нельзя, только направление",
+            "Рейтинг и жалобы на цену берутся из отзывов за то же окно",
             "Нет остатка/стока в расчёте — падение из-за out-of-stock не отсеивается",
             "Сигнал «поднять цену» слабый без эластичности",
-            f"Данные отзывов доступны по {anchor.isoformat()} включительно",
+            f"Данные продаж доступны по {anchor.isoformat()} включительно",
         ],
     }
 
@@ -1435,47 +1455,49 @@ def _report_name(
 async def _manager_analytics_report(args: dict[str, Any]) -> dict[str, Any]:
     """Сводный отчёт менеджеру: рост/падение, критические остатки, негатив.
 
-    Композитный инструмент. Спрос — поток отзывов (прокси) за два смежных окна
-    по window_days; остаток — часовой снэпшот 1С ProductBalances. Собирает пять
-    блоков: топ растущих, топ падающих, критические остатки, товары с негативом
-    и приоритезированные рекомендации менеджеру.
+    Композитный инструмент. Спрос — продажи 1С в штуках за два смежных окна по
+    window_days; остаток — часовой снэпшот 1С ProductBalances; негатив — из
+    отзывов. Собирает пять блоков: топ растущих, топ падающих, критические
+    остатки, товары с негативом и приоритезированные рекомендации менеджеру.
     """
     window_days = _arg_int(args, "window_days", 30, 1, 180)
     limit = _arg_int(args, "limit", 10, 1, 50)
-    min_reviews = _arg_float(args, "min_reviews", 3.0, 0.0)
+    min_units = _arg_float(args, "min_units", 5.0, 0.0)
     critical_days = _arg_float(args, "critical_days", 7.0, 0.0)
     negative_min = _arg_int(args, "negative_min", 2, 1, 100)
 
-    anchor = await _latest_review_date()
+    anchor = await latest_sales_date()
     if anchor is None:
-        return {"note": _NO_REVIEWS_NOTE, "checked_products": 0}
+        return {"note": NO_SALES_NOTE, "checked_products": 0}
 
     now_start, now_end, prev_start, prev_end = _windows(anchor, window_days)
-    demand_now = await _review_demand_by_code(now_start, now_end)
-    demand_prev = await _review_demand_by_code(prev_start, prev_end)
+    demand_now = await get_sales_demand_by_code(now_start, now_end)
+    demand_prev = await get_sales_demand_by_code(prev_start, prev_end)
+    # Негатив/рейтинг — из отзывов за текущее окно (качественный сигнал).
+    reviews_now = await _review_demand_by_code(now_start, now_end)
     if not demand_now and not demand_prev:
         return {
             "window_days": window_days,
             "data_through": anchor.isoformat(),
             "checked_products": 0,
-            "note": _NO_REVIEWS_NOTE,
+            "note": NO_SALES_NOTE,
         }
 
     balance_by_code, name_by_code, refreshed_at = (
         await get_balance_snapshot_or_refresh()
     )
 
-    now_by = {c: float(d["count"]) for c, d in demand_now.items()}
-    prev_by = {c: float(d["count"]) for c, d in demand_prev.items()}
+    now_by = {c: float(d["quantity"]) for c, d in demand_now.items()}
+    prev_by = {c: float(d["quantity"]) for c, d in demand_prev.items()}
     codes = sorted(set(now_by) | set(prev_by))
 
-    # --- Рост / падение спроса (по потоку отзывов) ------------------------
+    # --- Рост / падение спроса (по продажам 1С) ---------------------------
     trend: list[dict[str, Any]] = []
     for code in codes:
         now_qty = now_by.get(code, 0.0)
         prev_qty = prev_by.get(code, 0.0)
         # Отсекаем шум: должна быть база хотя бы в одном окне.
-        if now_qty < min_reviews and prev_qty < min_reviews:
+        if now_qty < min_units and prev_qty < min_units:
             continue
         is_new = prev_qty <= 0
         growth_pct = _growth_pct(now_qty, prev_qty)
@@ -1484,8 +1506,8 @@ async def _manager_analytics_report(args: dict[str, Any]) -> dict[str, Any]:
                 "code": code,
                 "seller_article": code,
                 "name": _report_name(code, name_by_code, demand_now, demand_prev),
-                "reviews_now": round(now_qty, 2),
-                "reviews_prev": round(prev_qty, 2),
+                "sales_now": round(now_qty, 2),
+                "sales_prev": round(prev_qty, 2),
                 "delta": round(now_qty - prev_qty, 2),
                 "growth_pct": growth_pct,
                 "is_new": is_new,
@@ -1497,7 +1519,7 @@ async def _manager_analytics_report(args: dict[str, Any]) -> dict[str, Any]:
     growing_pool = [
         it
         for it in trend
-        if it["reviews_now"] >= min_reviews
+        if it["sales_now"] >= min_units
         and (it["is_new"] or (it["growth_pct"] is not None and it["growth_pct"] > 0))
     ]
     # По абсолютному приросту (объём × темп), не по сырому %: 2000→2500 выше 1→32.
@@ -1505,7 +1527,7 @@ async def _manager_analytics_report(args: dict[str, Any]) -> dict[str, Any]:
         key=lambda it: (
             -it["delta"],
             -(it["growth_pct"] if it["growth_pct"] is not None else 0),
-            -it["reviews_now"],
+            -it["sales_now"],
         )
     )
     top_growing = growing_pool[:limit]
@@ -1514,7 +1536,7 @@ async def _manager_analytics_report(args: dict[str, Any]) -> dict[str, Any]:
         it
         for it in trend
         if not it["is_new"]
-        and it["reviews_prev"] >= min_reviews
+        and it["sales_prev"] >= min_units
         and it["growth_pct"] is not None
         and it["growth_pct"] < 0
     ]
@@ -1545,7 +1567,7 @@ async def _manager_analytics_report(args: dict[str, Any]) -> dict[str, Any]:
                 "seller_article": code,
                 "name": _report_name(code, name_by_code, demand_now, demand_prev),
                 "stock": stock,
-                "demand_reviews": round(qty, 2),
+                "demand_units": round(qty, 2),
                 "demand_per_day": round(v, 2),
                 "days_of_cover": cover,
                 "out_of_stock": out_of_stock,
@@ -1553,7 +1575,7 @@ async def _manager_analytics_report(args: dict[str, Any]) -> dict[str, Any]:
                     "продаётся, но остаток 0 в 1С — out-of-stock"
                     if out_of_stock
                     else (
-                        f"{v:.2f} отзыв/день, остаток {stock:g} → хватит "
+                        f"{v:.2f} шт/день, остаток {stock:g} → хватит "
                         f"~{cover:g} дн. (< {critical_days:g})"
                     )
                 ),
@@ -1569,9 +1591,9 @@ async def _manager_analytics_report(args: dict[str, Any]) -> dict[str, Any]:
     )
     critical_stock = critical_pool[:limit]
 
-    # --- Товары с негативными отзывами -----------------------------------
+    # --- Товары с негативными отзывами (из отзывов) ----------------------
     negative_pool: list[dict[str, Any]] = []
-    for code, d in demand_now.items():
+    for code, d in reviews_now.items():
         low = int(d.get("low") or 0)
         low_share = d.get("low_share")
         rated = int(d.get("rated") or 0)
@@ -1586,7 +1608,7 @@ async def _manager_analytics_report(args: dict[str, Any]) -> dict[str, Any]:
                 "rated": rated,
                 "avg_rating": d.get("avg_rating"),
                 "low_share": low_share,
-                "reviews_now": round(now_by.get(code, 0.0), 2),
+                "sales_now": round(now_by.get(code, 0.0), 2),
                 "evidence": (
                     f"{low} оценок 1–2★ из {rated}"
                     + (
@@ -1646,7 +1668,7 @@ async def _manager_analytics_report(args: dict[str, Any]) -> dict[str, Any]:
                 ),
                 "codes": [it["code"] for it in top_declining[:5]],
                 "evidence": (
-                    f"{len(declining_pool)} товаров с падением потока отзывов; "
+                    f"{len(declining_pool)} товаров с падением продаж; "
                     f"худший {top_declining[0]['code']} "
                     f"({top_declining[0]['delta']:+g}, "
                     f"{top_declining[0]['growth_pct']:+g}%)"
@@ -1710,7 +1732,7 @@ async def _manager_analytics_report(args: dict[str, Any]) -> dict[str, Any]:
 
     summary = (
         f"Отчёт за {window_days} дн. (данные по {anchor.isoformat()}). "
-        f"Проанализировано {len(codes)} товаров с отзывами. "
+        f"Проанализировано {len(codes)} товаров с продажами. "
         f"Растущих: {len(growing_pool)}, падающих: {len(declining_pool)}, "
         f"критических по остатку: {len(critical_pool)}, "
         f"с негативом: {len(negative_pool)}."
@@ -1729,7 +1751,7 @@ async def _manager_analytics_report(args: dict[str, Any]) -> dict[str, Any]:
         "data_through": anchor.isoformat(),
         "balances_as_of": refreshed_at.isoformat() if refreshed_at else None,
         "checked_products": len(codes),
-        "min_reviews": min_reviews,
+        "min_units": min_units,
         "critical_days": critical_days,
         "negative_min": negative_min,
         "summary": summary,
@@ -1739,19 +1761,19 @@ async def _manager_analytics_report(args: dict[str, Any]) -> dict[str, Any]:
         "negative_reviews": negative_reviews,
         "recommendations": recommendations,
         "limitations": [
-            "Спрос — поток отзывов (прокси), а НЕ продажи в штуках; рост/падение "
-            "отражают динамику отзывов, выручку в рублях считать нельзя",
-            "«Рынок»/портфель — собственный ассортимент в отзывах, не категория "
-            "Ozon/WB и не конкуренты",
+            "Спрос — продажи 1С в штуках (отгрузки учётки); рост/падение отражают "
+            "динамику продаж, выручку в рублях считать нельзя",
+            "«Рынок»/портфель — собственный ассортимент по продажам 1С, не "
+            "категория Ozon/WB и не конкуренты",
             "Остаток — из часового снэпшота 1С ProductBalances (склад учётки), "
-            "не FBO маркетплейса; истории остатков нет; days_of_cover — оценка "
-            "сверху (реально хватит на меньше)",
-            "Падающие отбираются при базе ≥ min_reviews в прошлом окне, растущие — "
-            "при ≥ min_reviews в текущем; малые выборки в отчёт не попадают",
-            "Топ растущих/падающих ранжируется по абсолютному приросту отзывов "
+            "не FBO маркетплейса; истории остатков нет",
+            "Негатив/рейтинг — из отзывов Ozon/WB за текущее окно",
+            "Падающие отбираются при базе ≥ min_units в прошлом окне, растущие — "
+            "при ≥ min_units в текущем; малые выборки в отчёт не попадают",
+            "Топ растущих/падающих ранжируется по абсолютному приросту продаж "
             "(delta), не по сырому проценту: 2000→2500 (+500) выше, чем "
             "1→32 (+3100%); в evidence всегда штуки и процент",
-            f"Данные отзывов доступны по {anchor.isoformat()} включительно",
+            f"Данные продаж доступны по {anchor.isoformat()} включительно",
         ],
     }
 
@@ -1900,8 +1922,8 @@ _TOOL_LIST: list[Tool] = [
     Tool(
         name="explainSalesDrop",
         description=(
-            "Диагностика, почему упал спрос на товар: сравнивает поток отзывов "
-            "(прокси спроса) за два периода, средний рейтинг, негатив и текущий "
+            "Диагностика, почему упали продажи товара: сравнивает продажи 1С "
+            "(штуки) за два периода, средний рейтинг отзывов, негатив и текущий "
             "остаток из 1С. Вызывай на «почему упали продажи» / «почему товар "
             "хуже продаётся». "
             "ОБЯЗАТЕЛЬНО: вызывай ТОЛЬКО если пользователь уже назвал номер "
@@ -1953,15 +1975,14 @@ _TOOL_LIST: list[Tool] = [
     Tool(
         name="lowStockProducts",
         description=(
-            "Какие товары скоро закончатся. Скорость спроса считается по потоку "
-            "отзывов (прокси, отзывы/день), остаток — из часового снэпшота 1С "
-            "ProductBalances; days_of_cover — оценка сверху (реально хватит на "
-            "меньше). Позиции с НУЛЕВЫМ остатком исключаются (они уже кончились, "
-            "а не «заканчиваются»). Возвращает товары с покрытием ниже порога "
-            "(below_threshold=true). Если срочных нет — вернёт ближайшие по "
-            "запасу. Вызывай на «какие товары заканчиваются», «что скоро "
-            "кончится». Коды не нужны. Отвечай по summary; не выдумывай «нет "
-            "продаж», если checked_products > 0."
+            "Какие товары скоро закончатся. Скорость спроса считается по продажам "
+            "1С (штуки/день), остаток — из часового снэпшота 1С ProductBalances; "
+            "days_of_cover — остаток / скорость продаж. Позиции с НУЛЕВЫМ остатком "
+            "исключаются (они уже кончились, а не «заканчиваются»). Возвращает "
+            "товары с покрытием ниже порога (below_threshold=true). Если срочных "
+            "нет — вернёт ближайшие по запасу. Вызывай на «какие товары "
+            "заканчиваются», «что скоро кончится». Коды не нужны. Отвечай по "
+            "summary; не выдумывай «нет продаж», если checked_products > 0."
         ),
         parameters={
             "type": "object",
@@ -1992,8 +2013,8 @@ _TOOL_LIST: list[Tool] = [
         name="productionOrder",
         description=(
             "Что заказать в производство. Отбирает то, что РЕАЛЬНО продаётся "
-            "(спрос по отзывам-прокси), но чей остаток нулевой или околонулевой "
-            "(быстро кончается). Остаток — из часового снэпшота 1С; qty = "
+            "(спрос по продажам 1С в штуках), но чей остаток нулевой или "
+            "околонулевой (быстро кончается). Остаток — из часового снэпшота 1С; qty = "
             "(срок производства + целевой запас) × скорость − остаток. Вызывай на "
             "«что произвести», «что заказать в производство». Коды не нужны. "
             "Если needed_count>0 — заголовок «Первые N позиций по приоритету:» "
@@ -2026,11 +2047,11 @@ _TOOL_LIST: list[Tool] = [
                         "дней (по умолчанию 10)."
                     ),
                 },
-                "min_reviews": {
+                "min_units": {
                     "type": "number",
                     "description": (
-                        "Минимум отзывов в окне, чтобы считать товар «реально "
-                        "продаётся» (по умолчанию 2)."
+                        "Минимум продаж (штук) в окне, чтобы считать товар "
+                        "«реально продаётся» (по умолчанию 1)."
                     ),
                 },
                 "limit": {
@@ -2045,10 +2066,10 @@ _TOOL_LIST: list[Tool] = [
     Tool(
         name="marketOutperformers",
         description=(
-            "Какие товары растут быстрее рынка по потоку отзывов (прокси спроса). "
-            "«Рынок» — весь собственный ассортимент в отзывах, не категория "
+            "Какие товары растут быстрее рынка по продажам 1С (штуки). "
+            "«Рынок» — весь собственный ассортимент по продажам, не категория "
             "маркетплейса. Сравнивает рост SKU с ростом портфеля за два окна. "
-            "Сортирует по абсолютному вкладу (excess_reviews), не по сырому %: "
+            "Сортирует по абсолютному вкладу (excess_units), не по сырому %: "
             "крупный прирост выше мелкого 1→32 с большой относительной динамикой. "
             "Вызывай на «что растёт быстрее рынка», «какие хиты». Коды не нужны. "
             "Отвечай по summary; позиции с outperforms=false не называй хитами."
@@ -2068,10 +2089,11 @@ _TOOL_LIST: list[Tool] = [
                         "Минимальный отрыв от рынка (0.2 = +20 п.п., по умолч. 0.2)."
                     ),
                 },
-                "min_reviews": {
+                "min_units": {
                     "type": "number",
                     "description": (
-                        "Минимум отзывов в окне, чтобы учитывать SKU (по умолч. 3)."
+                        "Минимум продаж (штук) в окне, чтобы учитывать SKU "
+                        "(по умолчанию 5)."
                     ),
                 },
                 "limit": {
@@ -2119,8 +2141,8 @@ _TOOL_LIST: list[Tool] = [
         name="priceChangeCandidates",
         description=(
             "Какие товары требуют изменения цены. Без суммы в рублях: только "
-            "направление lower/raise по падению спроса (поток отзывов), жалобам "
-            "«дорого» в отзывах или росту спроса при высоком рейтинге. Вызывай на "
+            "направление lower/raise по падению продаж 1С (штуки), жалобам "
+            "«дорого» в отзывах или росту продаж при высоком рейтинге. Вызывай на "
             "«кому менять цену», «где дорого». Коды не нужны. В каждой позиции "
             "есть seller_article — указывай его в ответе вместе с названием."
         ),
@@ -2133,10 +2155,11 @@ _TOOL_LIST: list[Tool] = [
                         "Окно сравнения спроса, дней (1–180, по умолчанию 30)."
                     ),
                 },
-                "min_reviews": {
+                "min_units": {
                     "type": "number",
                     "description": (
-                        "Минимум отзывов в окне, чтобы учитывать SKU (по умолч. 5)."
+                        "Минимум продаж (штук) в окне, чтобы учитывать SKU "
+                        "(по умолчанию 10)."
                     ),
                 },
                 "limit": {
@@ -2154,7 +2177,8 @@ _TOOL_LIST: list[Tool] = [
             "Сводный аналитический отчёт менеджеру одним вызовом. Собирает пять "
             "блоков: топ растущих товаров, топ падающих, товары с критическими "
             "остатками, товары с негативными отзывами и приоритезированные "
-            "рекомендации. Спрос — поток отзывов (прокси), остаток — снэпшот 1С. "
+            "рекомендации. Спрос — продажи 1С (штуки), остаток — снэпшот 1С, "
+            "негатив — отзывы. "
             "Вызывай на «сделай отчёт», «аналитический отчёт», «сводка / дайджест "
             "по ассортименту», «отчёт менеджеру», «общая аналитика», «что "
             "происходит с товарами». Коды не нужны. Не собирай такой отчёт из "
@@ -2162,8 +2186,8 @@ _TOOL_LIST: list[Tool] = [
             "В ответе оформи 5 разделов заголовками и, где есть данные, списками "
             "«<seller_article> — <имя>: <evidence>»; обязательно перескажи блок "
             "recommendations. Пустые блоки помечай как «сигналов нет». Упомяни "
-            "data_through. Не выдумывай выручку/штуки. Топ растущих/падающих уже "
-            "отсортирован по абсолютному приросту отзывов — не переставляй по %."
+            "data_through. Не выдумывай выручку в рублях. Топ растущих/падающих "
+            "уже отсортирован по абсолютному приросту продаж — не переставляй по %."
         ),
         parameters={
             "type": "object",
@@ -2180,11 +2204,11 @@ _TOOL_LIST: list[Tool] = [
                         "Сколько позиций в каждом топе (1–50, по умолчанию 10)."
                     ),
                 },
-                "min_reviews": {
+                "min_units": {
                     "type": "number",
                     "description": (
-                        "Минимум отзывов в окне, чтобы товар попал в рост/падение "
-                        "(по умолчанию 3)."
+                        "Минимум продаж (штук) в окне, чтобы товар попал в "
+                        "рост/падение (по умолчанию 5)."
                     ),
                 },
                 "critical_days": {

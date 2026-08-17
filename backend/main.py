@@ -17,8 +17,15 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from openai import AsyncOpenAI
 
 from balances import balance_refresh_loop
-from config import MODEL, openai_api_key, openai_base_url
+from config import (
+    ENABLE_BALANCE_SNAPSHOT,
+    ENABLE_SALES_SNAPSHOT,
+    MODEL,
+    openai_api_key,
+    openai_base_url,
+)
 from db import close_mongo, connect_mongo, get_mongo_client
+from sales_snapshot import sales_refresh_loop
 from stream import stream_chat
 from tools import openai_tool_schemas
 
@@ -26,14 +33,23 @@ from tools import openai_tool_schemas
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     await connect_mongo()
-    # Фоновая задача: снэпшот остатков из 1С раз в час.
-    balances_task = asyncio.create_task(balance_refresh_loop())
+    # Фоновые снэпшоты можно отключить (read-only экземпляр) через ENV-флаги.
+    tasks: list[asyncio.Task] = []
+    if ENABLE_BALANCE_SNAPSHOT:
+        # Снэпшот остатков из 1С раз в час.
+        tasks.append(asyncio.create_task(balance_refresh_loop()))
+    if ENABLE_SALES_SNAPSHOT:
+        # Дневной снэпшот продаж из 1С раз в сутки
+        # (первый прогон наполняет историю за 180 дней).
+        tasks.append(asyncio.create_task(sales_refresh_loop()))
     try:
         yield
     finally:
-        balances_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await balances_task
+        for task in tasks:
+            task.cancel()
+        for task in tasks:
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
         await close_mongo()
 
 

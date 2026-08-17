@@ -16,6 +16,7 @@ from config import (
     MONGO_BALANCE_COLLECTION,
     MONGO_DB,
     MONGO_SALES_COLLECTION,
+    MONGO_SALES_SNAPSHOT_COLLECTION,
     MONGODB_URI,
 )
 
@@ -60,6 +61,16 @@ def balance_collection() -> AsyncIOMotorCollection:
 def balance_meta_collection() -> AsyncIOMotorCollection:
     """Метаданные снэпшота остатков (время обновления, число позиций)."""
     return get_db()[f"{MONGO_BALANCE_COLLECTION}_meta"]
+
+
+def sales_snapshot_collection() -> AsyncIOMotorCollection:
+    """Дневной снэпшот продаж из 1С (один документ на день+код)."""
+    return get_db()[MONGO_SALES_SNAPSHOT_COLLECTION]
+
+
+def sales_snapshot_meta_collection() -> AsyncIOMotorCollection:
+    """Метаданные снэпшота продаж (время обновления, глубина, число позиций)."""
+    return get_db()[f"{MONGO_SALES_SNAPSHOT_COLLECTION}_meta"]
 
 
 def serialize_value(value: Any) -> Any:

@@ -1,0 +1,61 @@
+# Второй экземпляр стека (эта ветка) на ДРУГИХ портах, читающий ТУ ЖЕ MongoDB,
+# что и основной стек (docker-compose.yml).
+#
+# Отдельный проект (name: mirrolla-branch) => свои контейнеры и своя сеть, поэтому
+# nginx фронтенда резолвит свой backend внутри ветки без конфликтов с основным.
+# Свою MongoDB ветка НЕ поднимает: backend ходит в уже запущенную Mongo основного
+# стека через опубликованный на хост порт (host.docker.internal:${MONGO_PORT}).
+#
+# Запуск (Mongo основного стека должна быть уже поднята):
+#   docker compose -f docker-compose.branch.yml up -d --build
+# Остановка:
+#   docker compose -f docker-compose.branch.yml down
+#
+# Порты можно переопределить в .env: BRANCH_BACKEND_PORT, BRANCH_FRONTEND_PORT.
+
+name: mirrolla-branch
+
+services:
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: mirrolla-branch-backend
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      # Та же база, что и основной стек: подключаемся к опубликованной на хост Mongo.
+      MONGODB_URI: mongodb://${MONGO_ROOT_USER:-mirrolla}:${MONGO_ROOT_PASSWORD}@host.docker.internal:${MONGO_PORT:-27017}/${MONGO_DB:-mirrolla}?authSource=admin
+      # Read-only экземпляр: не запускаем фоновые снэпшоты (их ведёт основной стек),
+      # чтобы не дублировать нагрузку на 1С и записи в общую БД.
+      ENABLE_BALANCE_SNAPSHOT: "false"
+      ENABLE_SALES_SNAPSHOT: "false"
+    ports:
+      - "${BRANCH_BACKEND_PORT:-8001}:8000"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health')",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: mirrolla-branch-frontend
+    restart: unless-stopped
+    ports:
+      - "${BRANCH_FRONTEND_PORT:-8081}:80"
+    depends_on:
+      backend:
+        condition: service_healthy
